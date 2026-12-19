@@ -25,7 +25,7 @@ class ResidualVectorQuantizer(nn.Module):
                                                         sk_epsilon=sk_epsilon,
                                                         sk_iters=sk_iters,
                                                         use_linear=use_linear)
-                                        for n_e, sk_epsilon in zip(n_e_list,sk_epsilons) ])
+                                        for n_e, sk_epsilon in zip(n_e_list, sk_epsilons, strict=False) ])
 
     def get_codebook(self):
         all_codebook = []
@@ -43,13 +43,17 @@ class ResidualVectorQuantizer(nn.Module):
         residual = x
         for quantizer in self.vq_layers:
             x_res, loss, indices, distance = quantizer(residual, use_sk=use_sk)
-            residual = residual - x_res
-            x_q = x_q + x_res
+            # Appendix A.2. The residual has identity derivative at every level.
+            hard = x_res.detach()
+            residual = residual - hard
+            x_q = x_q + hard
 
             all_losses.append(loss)
             all_indices.append(indices)
             all_distances.append(distance)
 
+        # Use one straight-through estimator for the entire sum.
+        x_q = x + (x_q - x).detach()
         mean_losses = torch.stack(all_losses).mean()
         all_indices = torch.stack(all_indices, dim=-1)
         all_distances = torch.stack(all_distances, dim=1)

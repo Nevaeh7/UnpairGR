@@ -1,6 +1,6 @@
 import math
 import string
-from typing import Dict, Optional
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -294,6 +294,8 @@ class UMAGRTokenizer(nn.Module):
         lambda_align: float = 0.1,
         use_sk: bool = True,
     ):
+        if (paired_text is None) != (paired_image is None):
+            raise ValueError("A paired example must supply both views")
         device = None
         for tensor in [paired_text, paired_image, unpaired_image, unpaired_text]:
             if tensor is not None:
@@ -311,7 +313,7 @@ class UMAGRTokenizer(nn.Module):
         usage_distance_views = []
 
         if paired_text is not None and paired_image is not None:
-            paired_rep, r_text, r_image, text_distances, image_distances, weight_text, weight_image = self._paired_consensus_representation(
+            paired_rep, r_text, r_image, text_distances, image_distances, _, _ = self._paired_consensus_representation(
                 paired_text,
                 paired_image,
             )
@@ -331,27 +333,15 @@ class UMAGRTokenizer(nn.Module):
             if self.lambda_consistency > 0:
                 consistency_loss = self._consistency_loss(pair_distances, text_distances, image_distances)
 
-        if unpaired_image is not None:
-            r_uimg, rhat_uimg, qloss_uimg, _, image_distances_unpaired = self.encode_and_quantize(
-                unpaired_image, "image", use_sk=use_sk
+        for modality, values in (("text", unpaired_text), ("image", unpaired_image)):
+            if values is None:
+                continue
+            _, quantized, rq_loss, _, distances = self.encode_and_quantize(
+                values, modality, use_sk=use_sk
             )
-            unpaired_loss = (
-                unpaired_loss
-                + F.mse_loss(self.reconstruct_input(rhat_uimg, "image"), unpaired_image)
-                + qloss_uimg
-            )
-            usage_distance_views.append(image_distances_unpaired)
-
-        if unpaired_text is not None:
-            r_utxt, rhat_utxt, qloss_utxt, _, text_distances_unpaired = self.encode_and_quantize(
-                unpaired_text, "text", use_sk=use_sk
-            )
-            unpaired_loss = (
-                unpaired_loss
-                + F.mse_loss(self.reconstruct_input(rhat_utxt, "text"), unpaired_text)
-                + qloss_utxt
-            )
-            usage_distance_views.append(text_distances_unpaired)
+            reconstruction = self.reconstruct_input(quantized, modality)
+            unpaired_loss = unpaired_loss + F.mse_loss(reconstruction, values) + rq_loss
+            usage_distance_views.append(distances)
 
         if self.lambda_usage > 0 and usage_distance_views:
             usage_loss = self._usage_regularization(usage_distance_views)

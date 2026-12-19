@@ -1,177 +1,42 @@
-#!/usr/bin/env python3
-"""Build UnpairGR train/evaluation missing-modality semantic-ID indices.
+"""Fit one tokenizer and produce one active catalog per observation condition."""
 
-The script is intentionally non-invasive: it never overwrites the original
-repository data.  It creates run-local data roots under OUT_BASE and writes new
-index files with explicit names such as
-``Dataset.index_trainmissing_ot_r25_seed2026.json``.
-"""
-
-from __future__ import annotations
-
-import argparse
-import csv
-import filecmp
 import json
-import random
-import shutil
-from dataclasses import dataclass
+from argparse import Namespace
 from pathlib import Path
 
+import numpy as np
+import torch
 
-DATASETS = ("Arts", "Games", "Instruments")
-MODES = ("OT", "OI", "Random")
-RATIOS = (25, 50, 75, 100)
+from index.device_utils import set_seed
+from index.models.uma_gr import UMAGRTokenizer
+from index.trainer_umagr import UMAGRTrainer
 
-
-@dataclass(frozen=True)
-class MethodSpec:
-    name: str
-    source_data_root: Path
-    full_index: str
-    text_index: str
-    image_index: str
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--out-base",
-        type=Path,
-        default=Path.cwd() / "results" / "missing_modality",
-    )
-    parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument(
-        "--eval-manifest-root",
-        type=Path,
-        default=Path.cwd() / "data" / "missing_manifests",
-    )
-    parser.add_argument("--data-root", type=Path, default=Path.cwd() / "data")
-    parser.add_argument(
-        "--full-index",
-        default=".index_umagr.json",
-        help=(
-            "Full-route UnpairGR index used when a manifest assigns an item "
-            "to the paired/full route."
-        ),
-    )
-    parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=DATASETS)
-    parser.add_argument("--modes", nargs="+", default=list(MODES), choices=MODES)
-    parser.add_argument("--ratios", nargs="+", default=list(map(str, RATIOS)))
-    return parser.parse_args()
-
-
-def method_specs(args: argparse.Namespace) -> list[MethodSpec]:
-    return [
-        MethodSpec(
-            "umagr",
-            args.data_root,
-            args.full_index,
-            ".index_umagr_text.json",
-            ".index_umagr_image.json",
-        ),
-    ]
-
-
-def dataset_path(root: Path, dataset: str, suffix: str) -> Path:
-    return root / dataset / f"{dataset}{suffix}"
-
-
-def item_sort_key(item_id: str) -> tuple[int, int | str]:
-    value = str(item_id)
-    return (0, int(value)) if value.isdigit() else (1, value)
-
-
-def load_json(path: Path):
-    with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def write_json(path: Path, payload) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-
-
-def copy_or_link(source: Path, dest: Path) -> None:
-    if not source.is_file():
-        raise FileNotFoundError(f"missing required source file: {source}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() or dest.is_symlink():
-        if dest.is_symlink() and dest.resolve() == source.resolve():
-            return
-        if dest.is_file() and source.is_file() and filecmp.cmp(source, dest, shallow=False):
-            return
-        raise FileExistsError(
-            f"refusing to reuse stale run-local input: {dest}; "
-            "choose a new --out-base or remove it explicitly"
-        )
-    try:
-        dest.symlink_to(source)
-    except OSError:
-        shutil.copy2(source, dest)
+ROUTES = ("pair", "text", "image")
+MASK_SEED = 20260929  # Fixed across optimization seeds.
 
 
 def normalize_route(value: str) -> str:
     lowered = str(value).lower()
-    if lowered in {"text", "text_only", "ot"}:
+    if lowered in {"text", "text_only", "ot", "to"}:
         return "text"
-    if lowered in {"image", "image_only", "oi"}:
+    if lowered in {"image", "image_only", "oi", "io"}:
         return "image"
     if lowered in {"full", "paired", "both"}:
         return "full"
     raise ValueError(f"unknown route value: {value!r}")
 
 
-def train_item_ids(source_data_root: Path, dataset: str) -> list[str]:
-    inters = load_json(dataset_path(source_data_root, dataset, ".inter.json"))
-    item_ids: set[str] = set()
-    for items in inters.values():
-        for item in items[:-2]:
-            item_ids.add(str(item))
-    return sorted(item_ids, key=item_sort_key)
-
-
-def build_train_manifest(source_data_root: Path, dataset: str, mode: str, ratio: int, seed: int) -> dict:
-    ids = train_item_ids(source_data_root, dataset)
-    rng = random.Random(f"{seed}:{dataset}:train:{mode}:{ratio}")
-    selected_count = round(len(ids) * ratio / 100.0)
-    selected = set(rng.sample(ids, selected_count))
-    assignments: dict[str, str] = {}
-    for item_id in ids:
-        if item_id not in selected:
-            assignments[item_id] = "full"
-        elif mode == "OT":
-            assignments[item_id] = "text"
-        elif mode == "OI":
-            assignments[item_id] = "image"
-        else:
-            assignments[item_id] = "text" if rng.random() < 0.5 else "image"
-    return {
-        "dataset": dataset,
-        "split": "train",
-        "mode": mode,
-        "ratio": ratio,
-        "seed": seed,
-        "item_scope": "training items from inter.json items[:-2]",
-        "assignments": assignments,
-    }
-
-
-def load_eval_manifest(
-    eval_manifest_root: Path,
+def load_manifest(
+    manifest_root: Path,
     dataset: str,
     mode: str,
     ratio: int,
     seed: int,
 ) -> dict:
-    path = eval_manifest_root / (
-        f"{dataset.lower()}_{mode.lower()}_r{ratio}_seed{seed}.manifest.json"
-    )
-    payload = load_json(path)
+    path = manifest_root / (f"{dataset.lower()}_{mode.lower()}_r{ratio}_seed{seed}.manifest.json")
+    payload = json.loads(path.read_text())
     if not isinstance(payload, dict):
-        raise ValueError(f"manifest must be a JSON object: {path}")
+        raise TypeError(f"manifest must be a JSON object: {path}")
     expected_mode = {
         "OT": "text_only",
         "OI": "image_only",
@@ -193,8 +58,7 @@ def load_eval_manifest(
     if not isinstance(raw_assignments, dict) or not raw_assignments:
         raise ValueError(f"manifest assignments must be a non-empty object: {path}")
     assignments = {
-        str(item_id): normalize_route(route)
-        for item_id, route in raw_assignments.items()
+        str(item_id): normalize_route(route) for item_id, route in raw_assignments.items()
     }
     allowed_routes = {
         "OT": {"full", "text"},
@@ -219,16 +83,7 @@ def load_eval_manifest(
         raise ValueError(f"total_items mismatch in {path}")
     if payload.get("assignment_counts") != counts:
         raise ValueError(f"assignment_counts mismatch in {path}")
-    return {
-        "dataset": dataset,
-        "split": "eval",
-        "mode": mode,
-        "ratio": ratio,
-        "seed": seed,
-        "item_scope": f"Table2 fixed eval manifest: {path}",
-        "assignments": assignments,
-        "source_manifest": str(path),
-    }
+    return assignments
 
 
 def route_counts(assignments: dict[str, str]) -> dict[str, int]:
@@ -238,129 +93,195 @@ def route_counts(assignments: dict[str, str]) -> dict[str, int]:
     return counts
 
 
-def build_index_for_manifest(
-    spec: MethodSpec,
-    dataset: str,
-    manifest: dict,
-    output_data_root: Path,
-    output_index_suffix: str,
-) -> tuple[Path, dict[str, int]]:
-    source_dir = spec.source_data_root / dataset
-    output_dir = output_data_root / dataset
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    for suffix in {".inter.json", ".item.json", spec.full_index, spec.text_index, spec.image_index}:
-        source = source_dir / f"{dataset}{suffix}"
-        if not source.is_file():
-            raise FileNotFoundError(f"{spec.name} {dataset}: missing required source file {source}")
-        copy_or_link(source, output_dir / source.name)
-
-    full = load_json(dataset_path(spec.source_data_root, dataset, spec.full_index))
-    text = load_json(dataset_path(spec.source_data_root, dataset, spec.text_index))
-    image = load_json(dataset_path(spec.source_data_root, dataset, spec.image_index))
-    assignments = manifest["assignments"]
-    if not assignments:
-        raise ValueError(f"empty {manifest['split']} assignments for {dataset}")
-    assignment_ids = set(assignments)
-    full_ids = {str(item_id) for item_id in full}
-    unknown_ids = assignment_ids - full_ids
-    if unknown_ids:
-        raise ValueError(
-            f"{len(unknown_ids)} manifest item IDs are absent from the full index "
-            f"for {dataset}"
-        )
-    if manifest["split"] == "eval" and assignment_ids != full_ids:
-        raise ValueError(
-            f"evaluation manifest must cover the full item catalog for {dataset}: "
-            f"manifest={len(assignment_ids)} full_index={len(full_ids)}"
-        )
-    mixed = {}
-    for item_id in sorted(full, key=item_sort_key):
-        route = assignments.get(str(item_id), "full")
-        if route == "text":
-            mixed[item_id] = text[item_id]
-        elif route == "image":
-            mixed[item_id] = image[item_id]
-        else:
-            mixed[item_id] = full[item_id]
-
-    output_path = output_dir / f"{dataset}{output_index_suffix}"
-    write_json(output_path, mixed)
-    return output_path, route_counts({item_id: assignments.get(str(item_id), "full") for item_id in full})
+def partition(n, mode, ratio, mask_seed=MASK_SEED, assignments=None):
+    """Select items before fitting. Split the remaining pool by observation type."""
+    if mode not in ("TO", "IO", "Random") or not 0 <= ratio <= 100:
+        raise ValueError("Expected TO, IO or Random and a percentage from 0 to 100")
+    rng = np.random.default_rng(mask_seed)
+    order = rng.permutation(n)
+    nd = round(n * 0.05)
+    diagnostic, pool = order[:nd], order[nd:]
+    count = round(n * ratio / 100)
+    if assignments is None:
+        routes = rng.integers(1, 3, n, dtype=np.int64)
+        if mode != "Random":
+            routes.fill(1 if mode == "TO" else 2)
+        # Uniform selection stratified by the independently drawn diagnostic split.
+        held_count = round(nd * ratio / 100)
+        routes[pool[: len(pool) - count + held_count]] = 0
+        routes[diagnostic[: nd - held_count]] = 0
+    else:
+        if set(assignments) != set(map(str, range(n))):
+            raise ValueError("Manifest must cover every item ID exactly once")
+        values = {"full": 0, "text": 1, "image": 2}
+        routes = np.array([values[assignments[str(i)]] for i in range(n)])
+    if np.count_nonzero(routes) != count:
+        raise ValueError("Assignment count does not match the missingness ratio")
+    split = {"catalog": routes, "diagnostic": diagnostic}
+    for code, name in enumerate(ROUTES):
+        ids = pool[routes[pool] == code]
+        nv = max(1, round(len(ids) * 0.1)) if len(ids) > 1 else 0
+        split["train_" + name] = ids[nv:]
+        split["valid_" + name] = ids[:nv]
+    return split
 
 
-def main() -> int:
-    args = parse_args()
-    ratios = [int(r) for r in args.ratios]
-    invalid = [r for r in ratios if r not in RATIOS]
-    if invalid:
-        raise SystemExit(f"unsupported ratios: {invalid}")
+class VisibleRows:
+    """A single route. For a unimodal group only one feature array is indexed."""
 
-    out_base: Path = args.out_base
-    manifest_root = out_base / "manifests"
-    audit_rows: list[dict[str, str | int]] = []
+    def __init__(self, arrays, ids, route):
+        self.views = {}
+        for name, array in arrays.items():
+            if route == "pair" or name == route:
+                x = np.asarray(array[ids], dtype=np.float32)
+                if not np.isfinite(x).all():
+                    raise ValueError(f"Non-finite visible {name} features")
+                rms = np.sqrt(np.mean(x * x, axis=1, keepdims=True))
+                self.views[name] = torch.from_numpy(x / np.maximum(rms, 1e-8))
+        self.route = route
+        self.ids = ids
 
-    for dataset in args.datasets:
-        train_manifests = {}
-        eval_manifests = {}
-        for mode in args.modes:
-            for ratio in ratios:
-                train_manifest = build_train_manifest(
-                    args.data_root, dataset, mode, ratio, args.seed
-                )
-                train_path = manifest_root / f"{dataset.lower()}_train_{mode.lower()}_r{ratio}_seed{args.seed}.manifest.json"
-                write_json(train_path, train_manifest)
-                train_manifests[(mode, ratio)] = (train_manifest, train_path)
+    def __len__(self):
+        return len(self.ids)
 
-                eval_manifest = load_eval_manifest(
-                    args.eval_manifest_root, dataset, mode, ratio, args.seed
-                )
-                eval_path = manifest_root / f"{dataset.lower()}_eval_{mode.lower()}_r{ratio}_seed{args.seed}.manifest.json"
-                write_json(eval_path, eval_manifest)
-                eval_manifests[(mode, ratio)] = (eval_manifest, eval_path)
-
-        for spec in method_specs(args):
-            data_root = out_base / "data_roots" / spec.name / "data"
-            for mode in args.modes:
-                for ratio in ratios:
-                    for split, manifest_map in (("train", train_manifests), ("eval", eval_manifests)):
-                        manifest, manifest_path = manifest_map[(mode, ratio)]
-                        suffix = f".index_{split}missing_{mode.lower()}_r{ratio}_seed{args.seed}.json"
-                        output_path, counts = build_index_for_manifest(spec, dataset, manifest, data_root, suffix)
-                        total = sum(counts.values())
-                        audit_rows.append(
-                            {
-                                "method": spec.name,
-                                "dataset": dataset,
-                                "split": split,
-                                "mode": mode,
-                                "ratio": ratio,
-                                "seed": args.seed,
-                                "data_root": str(data_root),
-                                "index_file": suffix,
-                                "output_path": str(output_path),
-                                "manifest": str(manifest_path),
-                                "full_count": counts.get("full", 0),
-                                "text_count": counts.get("text", 0),
-                                "image_count": counts.get("image", 0),
-                                "total_count": total,
-                                "full_index": spec.full_index,
-                                "text_index": spec.text_index,
-                                "image_index": spec.image_index,
-                            }
-                        )
-
-    audit_path = out_base / "train_time_missing_index_audit.csv"
-    audit_path.parent.mkdir(parents=True, exist_ok=True)
-    with audit_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(audit_rows[0]))
-        writer.writeheader()
-        writer.writerows(audit_rows)
-
-    print(f"wrote audit: {audit_path}")
-    print(f"rows: {len(audit_rows)}")
-    return 0
+    def __getitem__(self, rows):
+        if self.route == "pair":
+            return {name: tensor[rows] for name, tensor in self.views.items()}
+        return self.views[self.route][rows]
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def visible_split(arrays, split, phase):
+    return {
+        route: VisibleRows(arrays, split[phase + "_" + route], route)
+        for route in ROUTES
+        if len(split[phase + "_" + route])
+    }
+
+
+def unique_ids(raw, k=256):
+    """Resolve a collision by changing the shortest available suffix in item order."""
+    result = raw.copy()
+    seen = set()
+    offsets = {}
+    for i, row in enumerate(raw):
+        key = tuple(map(int, row))
+        if key in seen:
+            for width in range(1, raw.shape[1] + 1):
+                prefix = key[:-width]
+                start = 0
+                for digit in key[-width:]:
+                    start = start * k + digit
+                stop = min(k**width, len(raw) + 1)
+                for offset in range(offsets.get((key, width), 1), stop):
+                    value = (start + offset) % (k**width)
+                    suffix = []
+                    for _ in range(width):
+                        value, digit = divmod(value, k)
+                        suffix.append(digit)
+                    candidate = prefix + tuple(reversed(suffix))
+                    if candidate not in seen:
+                        offsets[key, width] = offset + 1
+                        result[i] = candidate
+                        key = candidate
+                        break
+                else:
+                    offsets[key, width] = stop
+                    continue
+                break
+            else:
+                raise ValueError("Catalog exceeds the semantic ID capacity")
+        seen.add(key)
+    return result
+
+
+@torch.no_grad()
+def active_catalog(model, arrays, routes, device):
+    """After selection, encode every item once using only its assigned input."""
+    raw = np.empty((len(routes), len(model.num_emb_list)), dtype=np.int64)
+    for code, route in enumerate(ROUTES):
+        ids = np.flatnonzero(routes == code)
+        for start in range(0, len(ids), 512):
+            rows = ids[start : start + 512]
+            data = VisibleRows(arrays, rows, route)
+            views = {name + "_x": x.to(device) for name, x in data.views.items()}
+            codes, _ = model.get_indices(**views, use_sk=False, fuse_mode="consensus")
+            raw[rows] = codes.cpu().numpy()
+    return raw, unique_ids(raw, model.num_emb_list[0])
+
+
+def build(args, dataset, mode, ratio, root, device):
+    set_seed(args.seed)
+    prefix = args.data_root / dataset / dataset
+    arrays = {
+        name: np.load(prefix.with_suffix(suffix), mmap_mode="r", allow_pickle=False)
+        for name, suffix in [("text", ".emb-llama-td.npy"), ("image", ".emb-ViT-L-14.npy")]
+    }
+    n = len(arrays["text"])
+    if any(a.ndim != 2 or len(a) != n for a in arrays.values()):
+        raise ValueError("Expected aligned text and image matrices")
+    assignments = None
+    if args.manifest_root is not None:
+        # Accept the original file names (OT/OI). Apply the assignment at every stage.
+        label = {"TO": "OT", "IO": "OI", "Random": "Random"}[mode]
+        assignments = load_manifest(args.manifest_root, dataset, label, ratio, args.seed)
+    split = partition(n, mode, ratio, args.mask_seed, assignments)
+    root.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(root / "masks.npz", **split)
+    train = visible_split(arrays, split, "train")
+    valid = visible_split(arrays, split, "valid")
+    config = Namespace(
+        lr=1e-4 if dataset == "Arts" else 5e-4,
+        learner="AdamW",
+        weight_decay=0.01,
+        epochs=args.tokenizer_epochs,
+        eval_step=10,
+        device=str(device),
+        ckpt_dir=str(root),
+        seed=args.seed,
+        warmup_ratio=0.05,
+        max_grad_norm=1.0,
+        batch_size=768,
+        catalog_size=n,
+        alpha=1.0,
+        beta=0.25 if dataset == "Instruments" else 0.5,
+        lambda_align=0.1,
+    )
+    model = UMAGRTokenizer(
+        text_in_dim=arrays["text"].shape[1],
+        image_in_dim=arrays["image"].shape[1],
+        shared_dim=256,
+        trunk_layers=3,
+        trunk_heads=4,
+        num_emb_list=[256] * 4,
+        kmeans_init=False,
+        sk_epsilons=[0.0] * 4,
+        assignment_temperature=0.3,
+        lambda_consistency=0.025 if dataset == "Games" else 0.1,
+        lambda_usage=0.05 if dataset == "Arts" else 0.02,
+    )
+    trainer = UMAGRTrainer(config, model)
+    epoch, score = trainer.fit(
+        paired_dataset=train.get("pair"),
+        unpaired_text_dataset=train.get("text"),
+        unpaired_image_dataset=train.get("image"),
+        validation=valid,
+    )
+    raw, codes = active_catalog(model, arrays, split["catalog"], device)
+    # T5 reserves 0/1 for padding/EOS and 257 slots per residual level.
+    tokens = codes + 2 + np.arange(codes.shape[1])[None, :] * 257
+    np.savez_compressed(root / "catalog.npz", raw=raw, codes=codes, tokens=tokens)
+    return {
+        "dataset": dataset,
+        "mode": mode,
+        "ratio": ratio,
+        "seed": args.seed,
+        "mask_seed": args.mask_seed,
+        "catalog": dict(
+            zip(ROUTES, np.bincount(split["catalog"], minlength=3).tolist(), strict=True)
+        ),
+        "counts": {key: len(ids) for key, ids in split.items() if key != "catalog"},
+        "tokenizer_epoch": epoch,
+        "validation_loss": score,
+        "tokenizer_parameters": sum(p.numel() for p in model.parameters()),
+        "reassigned": int(np.any(raw != codes, axis=1).sum()),
+    }

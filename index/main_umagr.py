@@ -1,14 +1,11 @@
 import argparse
 import logging
-import random
 from typing import Optional
 
-import numpy as np
-import torch
-
-from uma_datasets import PairedEmbeddingDataset, SingleModalEmbeddingDataset
 from models.uma_gr import UMAGRTokenizer
 from trainer_umagr import UMAGRTrainer
+from uma_datasets import PairedEmbeddingDataset, SingleModalEmbeddingDataset
+
 from device_utils import get_preferred_device, set_seed
 
 
@@ -91,11 +88,11 @@ def main():
         args.paired_datasets,
         args.text_embedding_file,
         args.image_embedding_file,
-    )
+    ) if args.paired_datasets.strip() else None
 
     def build_single_modal_dataset(datasets: str, embedding_file: str, modality: str) -> Optional[SingleModalEmbeddingDataset]:
         if not datasets.strip():
-            logging.warning("No unpaired %s datasets configured; skipping that training stream.", modality)
+            logging.getLogger(__name__).warning("No unpaired %s datasets configured; skipping that training stream.", modality)
             return None
         return SingleModalEmbeddingDataset(
             args.data_root,
@@ -115,8 +112,13 @@ def main():
         modality="text",
     )
 
-    args.text_in_dim = paired_dataset.text_dim
-    args.image_in_dim = paired_dataset.image_dim
+    # An absent stream supplies no input. Its unused projection only needs a shape.
+    if paired_dataset is not None:
+        args.text_in_dim = paired_dataset.text_dim
+        args.image_in_dim = paired_dataset.image_dim
+    else:
+        args.text_in_dim = unpaired_text_dataset.dim if unpaired_text_dataset else 4096
+        args.image_in_dim = unpaired_image_dataset.dim if unpaired_image_dataset else 768
 
     model = UMAGRTokenizer(
         text_in_dim=args.text_in_dim,

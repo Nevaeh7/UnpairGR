@@ -50,7 +50,7 @@ def evaluate(args):
 
     candidate_trie = Trie(
         [
-            [0] + tokenizer.encode(candidate)
+            [0] + tokenizer.encode(candidate, add_special_tokens=not args.id_length)
             for candidate in all_items
         ]
     )
@@ -92,7 +92,7 @@ def evaluate(args):
                 output = model.generate(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
-                    max_new_tokens=10,
+                    max_new_tokens=args.id_length or 10,
                     # max_length=10,
                     prefix_allowed_tokens_fn=prefix_allowed_tokens,
                     num_beams=args.num_beams,

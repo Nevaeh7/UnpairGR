@@ -89,6 +89,8 @@ def parse_global_args(parser):
     return parser
 
 def parse_dataset_args(parser):
+    parser.add_argument("--id_length", type=int, default=0,
+                        help="Use fixed-length semantic IDs without an extra EOS label")
     parser.add_argument("--data_path", type=str, default="",
                         help="data directory")
     parser.add_argument("--tasks", type=str, default="seqrec",
@@ -338,17 +340,11 @@ def load_pretrain_datasets(args):
             elif task.lower() in {"seqitem2image", "seqimage2item", "seqitem2text", "seqtext2item", "fusionseqrec"}:
                 dataset = FusionSeqRecDataset(args, task=task.lower(), mode="train", prompt_sample_num=prompt_sample_num, sample_num=data_sample_num)
 
-            elif task.lower() == "item2imagedel" or task.lower() == "image2itemdel":
-                dataset = ItemImageDelDataset(args, task=task.lower(), prompt_sample_num=prompt_sample_num, sample_num=data_sample_num)
-
-            elif task.lower() == "seqimagedel":
-                dataset = SeqRecImageDelDataset(args, task=task.lower(), mode="train", prompt_sample_num=prompt_sample_num, sample_num=data_sample_num)
-
-            elif task.lower() == "seqitem2imagedel" or task.lower() == "seqimage2itemdel" or task.lower() == "fusionseqrecdel":
-                dataset = FusionSeqRecDelDataset(args, task=task.lower(), mode="train", prompt_sample_num=prompt_sample_num, sample_num=data_sample_num)
-
             else:
-                raise NotImplementedError
+                raise ValueError(
+                    f"Unsupported pretraining task {task!r}. For incomplete observations "
+                    "use run_missing_modality.sh to assign modalities before fitting."
+                )
 
             train_datasets.append(dataset)
 

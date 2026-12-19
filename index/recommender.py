@@ -45,10 +45,14 @@ def records(sequences, phase):
     return np.asarray(data, dtype=np.int64)
 
 
-def encode(batch, tokens):
+def encode(batch, tokens, *, include_eos=False):
     ix = batch[:, 2:]
     used = ix.ne(-1)
     x = tokens[ix.clamp_min(0)].masked_fill(~used[:, :, None], 0).flatten(1)
+    if not include_eos:
+        # Paper objective: the four identifier positions are the complete target.
+        return x, tokens[batch[:, 1]]
+    # The supplemental T5 runs also train the standard end-of-sequence marker.
     x = F.pad(x, (0, 1))
     x.scatter_(1, used.long().sum(1, keepdim=True) * tokens.shape[1], 1)
     return x, F.pad(tokens[batch[:, 1]], (0, 1), value=1)
@@ -128,12 +132,12 @@ def metrics(rank):
 
 
 @torch.no_grad()
-def evaluate(model, data, tokens, tables, changed, device, out=None):
+def evaluate(model, data, tokens, tables, changed, device, out=None, *, include_eos=False):
     model.eval()
     items = []
     scores = []
     for block in data.split(48):
-        x, _ = encode(block, tokens)
+        x, _ = encode(block, tokens, include_eos=include_eos)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             pred, log = search(model, x, tables, width=min(20, len(tokens)))
         items.append(pred.cpu().numpy())
@@ -155,7 +159,7 @@ def evaluate(model, data, tokens, tables, changed, device, out=None):
     return metrics(ranks)
 
 
-def train(root, seed, sequences, tokens, device, epochs=200):
+def train(root, seed, sequences, tokens, device, epochs=200, *, include_eos=False):
     """Initialize a new T5. Only validation users influence checkpoint choice."""
     torch.manual_seed(seed)
     model = make().to(device)
@@ -178,6 +182,7 @@ def train(root, seed, sequences, tokens, device, epochs=200):
         "max_history": 20,
         "beam": 20,
         "pretraining": None,
+        "include_eos": include_eos,
         "selection": "valid NDCG@10, HR@10, earliest epoch",
     }
     (root / "gr_config.json").write_text(json.dumps(details, indent=2))
@@ -190,15 +195,16 @@ def train(root, seed, sequences, tokens, device, epochs=200):
         for batch in tr[torch.randperm(len(tr), device=device)].split(bs):
             optimizer.zero_grad(set_to_none=True)
             for sub in batch.split(micro):
-                x, y = encode(sub, vocab)
+                x, y = encode(sub, vocab, include_eos=include_eos)
                 with torch.autocast(
                     device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"
                 ):
-                    val = (
-                        model(input_ids=x, attention_mask=x.ne(0), labels=y).loss
-                        * len(sub)
-                        / len(batch)
-                    )
+                    loss = model(input_ids=x, attention_mask=x.ne(0), labels=y).loss
+                    # T5 averages over positions. Section 3.3 sums the four
+                    # conditional losses for each target before averaging items.
+                    if not include_eos:
+                        loss = loss * y.shape[1]
+                    val = loss * len(sub) / len(batch)
                 val.backward()
                 running += val.detach()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
@@ -210,7 +216,7 @@ def train(root, seed, sequences, tokens, device, epochs=200):
         )
         if e % 10 and e != epochs:
             continue
-        metrics_valid = evaluate(model, valid, vocab, tables, None, device)
+        metrics_valid = evaluate(model, valid, vocab, tables, None, device, include_eos=include_eos)
         key = (metrics_valid["NDCG@10"], metrics_valid["HR@10"])
         logging.getLogger(__name__).info("Validation NDCG@10 %.6f, HR@10 %.6f", *key)
         if key > best:
@@ -222,6 +228,7 @@ def train(root, seed, sequences, tokens, device, epochs=200):
                     "validation": metrics_valid,
                     "updates": updates,
                     "tokens": vocab.cpu(),
+                    "include_eos": include_eos,
                 },
                 root / "rec_best.pt",
             )
@@ -231,8 +238,10 @@ def train(root, seed, sequences, tokens, device, epochs=200):
                 break
 
 
-def evaluate_selected(root, sequences, tokens, changed, device):
+def evaluate_selected(root, sequences, tokens, changed, device, *, include_eos=False):
     selected = torch.load(root / "rec_best.pt", map_location="cpu", weights_only=True)
+    if selected["include_eos"] != include_eos:
+        raise ValueError("This checkpoint uses a different target format")
     if not np.array_equal(selected["tokens"].numpy(), tokens):
         raise ValueError("The recommender checkpoint belongs to a different catalog")
     model = make()
@@ -247,6 +256,7 @@ def evaluate_selected(root, sequences, tokens, changed, device):
         changed,
         device,
         root / "predictions.npz",
+        include_eos=include_eos,
     )
     return {
         "selected_epoch": selected["epoch"],

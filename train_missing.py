@@ -10,7 +10,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from build_missing_indices import MASK_SEED, build
+from build_missing_indices import (
+    ADDITIONAL_MASK_SEED,
+    MASK_SEED,
+    build,
+    observation_split,
+)
 from index import recommender
 from index.device_utils import get_preferred_device
 
@@ -29,16 +34,22 @@ def parse_args():
         default=["TO", "IO", "Random"],
     )
     parser.add_argument(
-        "--ratios", nargs="+", type=int, choices=[25, 50, 75, 100], default=[25, 50, 75, 100]
+        "--ratios", nargs="+", type=int, choices=[0, 25, 50, 75, 100], default=[25, 50, 75, 100]
     )
     parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--mask-seed", type=int, default=MASK_SEED)
+    parser.add_argument("--protocol", choices=["paper", "additional"], default="paper")
+    parser.add_argument("--mask-seed", type=int)
+    parser.add_argument("--fusion-temperature", type=float, default=0.3)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--tokenizer-epochs", type=int, default=200)
     parser.add_argument("--epochs", type=int, default=200)
     for stage in ("build", "train", "evaluate"):
         parser.add_argument("--" + stage, type=int, choices=[0, 1], default=1)
     args = parser.parse_args()
+    if args.mask_seed is None:
+        args.mask_seed = MASK_SEED if args.protocol == "paper" else ADDITIONAL_MASK_SEED
+    if not np.isfinite(args.fusion_temperature) or args.fusion_temperature <= 0:
+        parser.error("Fusion temperature must be finite and positive")
     if min(args.epochs, args.tokenizer_epochs) <= 0:
         parser.error("Epoch counts must be positive")
     if not (args.build or args.train or args.evaluate) or (
@@ -70,8 +81,9 @@ def digest(path):
 
 
 def run(args, dataset, mode, ratio, device):
-    root = args.out_base / dataset / f"{mode.lower()}_r{ratio}_seed{args.seed}"
-    logging.getLogger(__name__).info("%s, Missing %d%% (%s), output %s", dataset, ratio, mode, root)
+    root = args.out_base / args.protocol / dataset / f"{mode.lower()}_r{ratio}_seed{args.seed}"
+    include_eos = args.protocol == "additional"
+    logging.getLogger(__name__).info("%s, %s, ratio %d%%, output %s", dataset, mode, ratio, root)
     metadata = root / "observations.json"
     if args.build:
         if root.exists() and any(root.iterdir()):
@@ -84,6 +96,11 @@ def run(args, dataset, mode, ratio, device):
     if not (args.train or args.evaluate):
         return
     report = json.loads(metadata.read_text())
+    if (
+        report["protocol"] != args.protocol
+        or report["fusion_temperature"] != args.fusion_temperature
+    ):
+        raise ValueError("The saved tokenizer uses a different protocol or temperature")
     setting = (dataset, mode, ratio, args.seed, args.mask_seed)
     if tuple(report[k] for k in ("dataset", "mode", "ratio", "seed", "mask_seed")) != setting:
         raise ValueError("This directory belongs to a different observation condition")
@@ -95,27 +112,59 @@ def run(args, dataset, mode, ratio, device):
     with np.load(root / "catalog.npz", allow_pickle=False) as catalog:
         tokens = catalog["tokens"]
         changed = np.any(catalog["codes"] != catalog["raw"], axis=1)
+    if not args.build:
+        source = "manifest" if args.manifest_root is not None else "sampled"
+        if report["assignment_source"] != source:
+            raise ValueError("Reuse requires the same observation source and MANIFEST_ROOT setting")
+        expected = observation_split(args, dataset, mode, ratio, len(tokens))
+        with np.load(root / "masks.npz", allow_pickle=False) as stored:
+            if any(not np.array_equal(stored[k], v) for k, v in expected.items()):
+                raise ValueError("Requested item assignments differ from the saved catalog")
     interactions = args.data_root / dataset / f"{dataset}.inter.json"
     sequences = read_sequences(interactions, len(tokens))
     if args.train:
         if (root / "rec_best.pt").exists():
             raise FileExistsError("Use RUN_TRAIN=0 for evaluation or train in a new OUT_BASE")
-        recommender.train(root, args.seed, sequences, tokens, device, args.epochs)
+        recommender.train(
+            root, args.seed, sequences, tokens, device, args.epochs, include_eos=include_eos
+        )
         (root / "interactions.sha256").write_text(digest(interactions))
     if args.evaluate:
         if (root / "interactions.sha256").read_text() != digest(interactions):
             raise ValueError("The interaction sequences changed after training")
-        result = recommender.evaluate_selected(root, sequences, tokens, changed, device)
+        result = recommender.evaluate_selected(
+            root, sequences, tokens, changed, device, include_eos=include_eos
+        )
         (root / "result.json").write_text(json.dumps(result, indent=2))
-        metrics = result["mean_results"]
-        return {
-            "dataset": dataset,
-            "condition": mode,
-            "ratio": ratio,
-            "hr10": metrics["hit@10"],
-            "ndcg10": metrics["ndcg@10"],
-            "result_path": str(root / "result.json"),
-        }
+        return {"result_path": str(root / "result.json"), **result}
+
+
+def write_summary(base):
+    # Rebuild the grid from completed conditions, including earlier invocations.
+    rows = []
+    for path in sorted(base.glob("*/*/*/result.json")):
+        meta = json.loads((path.parent / "observations.json").read_text())
+        metrics = json.loads(path.read_text())["mean_results"]
+        rows.append(
+            {
+                "protocol": meta["protocol"],
+                "seed": meta["seed"],
+                "mask_seed": meta["mask_seed"],
+                "fusion_temperature": meta["fusion_temperature"],
+                "dataset": meta["dataset"],
+                "condition": meta["mode"],
+                "ratio": meta["ratio"],
+                "hr10": metrics["hit@10"],
+                "ndcg10": metrics["ndcg@10"],
+                "result_path": str(path),
+            }
+        )
+    output = base / "unpairgr_missing_results.csv"
+    with output.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    return output
 
 
 def main():
@@ -124,19 +173,13 @@ def main():
     device = get_preferred_device(args.device)
     if device.type == "mps":
         device = torch.device("cpu")
-    rows = []
     for dataset in args.datasets:
-        for label in args.modes:
-            mode = {"OT": "TO", "OI": "IO"}.get(label, label)
-            for ratio in args.ratios:
-                rows.append(run(args, dataset, mode, ratio, device))
+        for ratio in dict.fromkeys(args.ratios):
+            modes = [{"OT": "TO", "OI": "IO"}.get(label, label) for label in args.modes]
+            for mode in dict.fromkeys(modes if ratio else ["Full"]):
+                run(args, dataset, mode, ratio, device)
     if args.evaluate:
-        output = args.out_base / "unpairgr_missing_results.csv"
-        with output.open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=rows[0].keys())
-            writer.writeheader()
-            writer.writerows(rows)
-        print(output)
+        print(write_summary(args.out_base))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,6 @@
 import argparse
-import collections
-import copy
 import json
 import os
-from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -11,8 +8,14 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
-from models.uma_gr import UMAGRTokenizer, code_prefixes
-from device_utils import get_preferred_device, is_cuda_device
+if __package__:
+    from .device_utils import get_preferred_device, is_cuda_device
+    from .models.uma_gr import UMAGRTokenizer, code_prefixes
+    from .semantic_ids import unique_ids
+else:
+    from device_utils import get_preferred_device, is_cuda_device
+    from models.uma_gr import UMAGRTokenizer, code_prefixes
+    from semantic_ids import unique_ids
 
 
 class EmbeddingDataset(Dataset):
@@ -76,7 +79,7 @@ class EmbeddingDataset(Dataset):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Generate UMA-GR semantic IDs")
+    parser = argparse.ArgumentParser(description="Generate UnpairGR semantic IDs")
     parser.add_argument("--datasets", type=str, required=True)
     parser.add_argument("--ckpt_path", type=str, required=True)
     parser.add_argument("--data_root", type=str, required=True)
@@ -103,26 +106,6 @@ def resolve_output_path(data_root, dataset, output_file):
     return Path(data_root) / dataset / f"{dataset}{output_file}"
 
 
-def check_collision(all_indices_str):
-    return len(all_indices_str) == len(set(all_indices_str))
-
-
-def get_indices_count(all_indices_str):
-    indices_count = collections.defaultdict(int)
-    for index in all_indices_str:
-        indices_count[index] += 1
-    return indices_count
-
-
-def get_collision_item(all_indices_str):
-    index2id = {}
-    for i, index in enumerate(all_indices_str):
-        if index not in index2id:
-            index2id[index] = []
-        index2id[index].append(i)
-    return [group for group in index2id.values() if len(group) > 1]
-
-
 def build_model(ckpt_args):
     return UMAGRTokenizer(
         text_in_dim=ckpt_args.text_in_dim,
@@ -143,66 +126,10 @@ def build_model(ckpt_args):
         assignment_temperature=getattr(ckpt_args, "assignment_temperature", 0.3),
         lambda_consistency=getattr(ckpt_args, "lambda_consistency", 0.0),
         lambda_usage=getattr(ckpt_args, "lambda_usage", 0.0),
-        reliability_floor=getattr(ckpt_args, "reliability_floor", 0.05),
+        reliability_floor=getattr(ckpt_args, "reliability_floor", 0.0),
+        fusion_temperature=getattr(ckpt_args, "fusion_temperature", None),
         reliability_epsilon=getattr(ckpt_args, "reliability_epsilon", 1e-6),
     )
-
-
-def solve_collisions(all_indices, all_distances):
-    all_indices_str = [str(index) for index in all_indices]
-    all_indices_str_set = set(all_indices_str)
-    sort_distances_index = np.argsort(all_distances, axis=2)
-
-    item_min_dis = defaultdict(list)
-    for item, distances in enumerate(all_distances):
-        for dis in distances:
-            item_min_dis[item].append(np.min(dis))
-
-    tt = 0
-    level = all_distances.shape[1] - 1
-    max_num = all_distances.shape[2]
-
-    while True:
-        if check_collision(all_indices_str) or tt == 2:
-            break
-
-        collision_item_groups = get_collision_item(all_indices_str)
-        for collision_items in collision_item_groups:
-            min_distances = [item_min_dis[item][level] for item in collision_items]
-            min_index = np.argsort(np.array(min_distances))
-
-            for i, m_index in enumerate(min_index):
-                if i == 0:
-                    continue
-
-                item = collision_items[m_index]
-                ori_code = copy.deepcopy(all_indices[item])
-
-                num = i
-                while str(ori_code) in all_indices_str_set and num < max_num:
-                    ori_code[level] = int(sort_distances_index[item][level][num])
-                    num += 1
-
-                for alt in range(1, max_num):
-                    if str(ori_code) in all_indices_str_set:
-                        ori_code = copy.deepcopy(all_indices[item])
-                        ori_code[level - 1] = int(sort_distances_index[item][level - 1][alt])
-
-                    num = 0
-                    while str(ori_code) in all_indices_str_set and num < max_num:
-                        ori_code[level] = int(sort_distances_index[item][level][num])
-                        num += 1
-
-                    if str(ori_code) not in all_indices_str_set:
-                        break
-
-                all_indices[item] = ori_code
-                all_indices_str[item] = str(ori_code)
-                all_indices_str_set.add(str(ori_code))
-
-        tt += 1
-
-    return all_indices
 
 
 def main():
@@ -235,7 +162,6 @@ def main():
         )
 
         all_indices = []
-        all_distances = []
         for batch in tqdm(loader, desc=f"Generate {dataset} [{data.mode}]"):
             text_batch = batch.get("text")
             image_batch = batch.get("image")
@@ -243,29 +169,15 @@ def main():
                 text_batch = text_batch.to(config.device)
             if image_batch is not None:
                 image_batch = image_batch.to(config.device)
-            indices, distances = model.get_indices(
+            indices, _ = model.get_indices(
                 text_x=text_batch,
                 image_x=image_batch,
                 use_sk=False,
                 fuse_mode=config.fuse_mode,
             )
             all_indices.extend(indices.cpu().numpy().tolist())
-            all_distances.extend(distances.cpu().numpy().tolist())
-
-        all_distances = np.array(all_distances)
-        all_indices = solve_collisions(all_indices, all_distances)
-        all_indices_str = [str(indices) for indices in all_indices]
-        collision_counts = get_indices_count(all_indices_str)
-        max_collision = max(collision_counts.values(), default=0)
-        if not check_collision(all_indices_str):
-            duplicate_groups = sum(
-                1 for count in collision_counts.values() if count > 1
-            )
-            raise RuntimeError(
-                f"{dataset}: collision repair left {duplicate_groups} duplicate "
-                f"semantic-ID groups (maximum multiplicity {max_collision}); "
-                "refusing to write an ambiguous index"
-            )
+        # Enumerate the fixed row order, independent of distances or batch size.
+        all_indices = unique_ids(all_indices, ckpt_args.num_emb_list[0])
 
         all_indices_dict = {}
         for item, indices in enumerate(all_indices):
@@ -279,7 +191,6 @@ def main():
         with open(output_path, "w") as fp:
             json.dump(all_indices_dict, fp, indent=4)
         print(f"Saved {dataset} semantic IDs to {output_path} (input_mode={data.mode})")
-        print("Max collisions after solve:", max_collision)
 
 
 if __name__ == "__main__":

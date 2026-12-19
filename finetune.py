@@ -70,7 +70,7 @@ def evaluate_generation_metrics(args, checkpoint_path, tokenizer_path, valid_dat
             all_items = dataset.get_all_items()
             candidate_trie = Trie(
                 [
-                    [0] + tokenizer.encode(candidate)
+                    [0] + tokenizer.encode(candidate, add_special_tokens=not args.id_length)
                     for candidate in all_items
                 ]
             )
@@ -95,7 +95,7 @@ def evaluate_generation_metrics(args, checkpoint_path, tokenizer_path, valid_dat
                 output = model.generate(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
-                    max_new_tokens=10,
+                    max_new_tokens=args.id_length or 10,
                     prefix_allowed_tokens_fn=prefix_allowed_tokens,
                     num_beams=args.num_beams,
                     num_return_sequences=args.num_beams,

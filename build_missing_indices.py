@@ -9,10 +9,12 @@ import torch
 
 from index.device_utils import set_seed
 from index.models.uma_gr import UMAGRTokenizer
+from index.semantic_ids import unique_ids
 from index.trainer_umagr import UMAGRTrainer
 
 ROUTES = ("pair", "text", "image")
-MASK_SEED = 20260929  # Fixed across optimization seeds.
+MASK_SEED = 2026
+ADDITIONAL_MASK_SEED = 20260929
 
 
 def normalize_route(value: str) -> str:
@@ -93,8 +95,10 @@ def route_counts(assignments: dict[str, str]) -> dict[str, int]:
     return counts
 
 
-def partition(n, mode, ratio, mask_seed=MASK_SEED, assignments=None):
+def partition(n, mode, ratio, mask_seed=MASK_SEED, assignments=None, *, protocol="paper"):
     """Select items before fitting. Split the remaining pool by observation type."""
+    if mode == "Full" and ratio == 0:
+        mode = "Random"
     if mode not in ("TO", "IO", "Random") or not 0 <= ratio <= 100:
         raise ValueError("Expected TO, IO or Random and a percentage from 0 to 100")
     rng = np.random.default_rng(mask_seed)
@@ -106,10 +110,19 @@ def partition(n, mode, ratio, mask_seed=MASK_SEED, assignments=None):
         routes = rng.integers(1, 3, n, dtype=np.int64)
         if mode != "Random":
             routes.fill(1 if mode == "TO" else 2)
-        # Uniform selection stratified by the independently drawn diagnostic split.
-        held_count = round(nd * ratio / 100)
-        routes[pool[: len(pool) - count + held_count]] = 0
-        routes[diagnostic[: nd - held_count]] = 0
+        if protocol == "paper":
+            # Appendix A.1 samples round(r*N) distinct items from the whole catalog.
+            selected = rng.choice(n, size=count, replace=False)
+            paired = np.ones(n, dtype=bool)
+            paired[selected] = False
+            routes[paired] = 0
+        elif protocol == "additional":
+            # Matched supplemental comparisons fix counts within each split.
+            held_count = round(nd * ratio / 100)
+            routes[pool[: len(pool) - count + held_count]] = 0
+            routes[diagnostic[: nd - held_count]] = 0
+        else:
+            raise ValueError("Unknown observation protocol")
     else:
         if set(assignments) != set(map(str, range(n))):
             raise ValueError("Manifest must cover every item ID exactly once")
@@ -158,42 +171,6 @@ def visible_split(arrays, split, phase):
     }
 
 
-def unique_ids(raw, k=256):
-    """Resolve a collision by changing the shortest available suffix in item order."""
-    result = raw.copy()
-    seen = set()
-    offsets = {}
-    for i, row in enumerate(raw):
-        key = tuple(map(int, row))
-        if key in seen:
-            for width in range(1, raw.shape[1] + 1):
-                prefix = key[:-width]
-                start = 0
-                for digit in key[-width:]:
-                    start = start * k + digit
-                stop = min(k**width, len(raw) + 1)
-                for offset in range(offsets.get((key, width), 1), stop):
-                    value = (start + offset) % (k**width)
-                    suffix = []
-                    for _ in range(width):
-                        value, digit = divmod(value, k)
-                        suffix.append(digit)
-                    candidate = prefix + tuple(reversed(suffix))
-                    if candidate not in seen:
-                        offsets[key, width] = offset + 1
-                        result[i] = candidate
-                        key = candidate
-                        break
-                else:
-                    offsets[key, width] = stop
-                    continue
-                break
-            else:
-                raise ValueError("Catalog exceeds the semantic ID capacity")
-        seen.add(key)
-    return result
-
-
 @torch.no_grad()
 def active_catalog(model, arrays, routes, device):
     """After selection, encode every item once using only its assigned input."""
@@ -209,9 +186,18 @@ def active_catalog(model, arrays, routes, device):
     return raw, unique_ids(raw, model.num_emb_list[0])
 
 
-def build(args, dataset, mode, ratio, root, device):
-    set_seed(args.seed)
-    prefix = args.data_root / dataset / dataset
+def observation_split(args, dataset, mode, ratio, n):
+    assignments = None
+    if args.manifest_root is not None:
+        if not ratio:
+            raise ValueError("Full does not require a missing-modality manifest")
+        label = {"TO": "OT", "IO": "OI", "Random": "Random"}[mode]
+        assignments = load_manifest(args.manifest_root, dataset, label, ratio, args.seed)
+    return partition(n, mode, ratio, args.mask_seed, assignments, protocol=args.protocol)
+
+
+def feature_arrays(data_root, dataset):
+    prefix = data_root / dataset / dataset
     arrays = {
         name: np.load(prefix.with_suffix(suffix), mmap_mode="r", allow_pickle=False)
         for name, suffix in [("text", ".emb-llama-td.npy"), ("image", ".emb-ViT-L-14.npy")]
@@ -219,12 +205,14 @@ def build(args, dataset, mode, ratio, root, device):
     n = len(arrays["text"])
     if any(a.ndim != 2 or len(a) != n for a in arrays.values()):
         raise ValueError("Expected aligned text and image matrices")
-    assignments = None
-    if args.manifest_root is not None:
-        # Accept the original file names (OT/OI). Apply the assignment at every stage.
-        label = {"TO": "OT", "IO": "OI", "Random": "Random"}[mode]
-        assignments = load_manifest(args.manifest_root, dataset, label, ratio, args.seed)
-    split = partition(n, mode, ratio, args.mask_seed, assignments)
+    return arrays
+
+
+def build(args, dataset, mode, ratio, root, device):
+    set_seed(args.seed)
+    arrays = feature_arrays(args.data_root, dataset)
+    n = len(arrays["text"])
+    split = observation_split(args, dataset, mode, ratio, n)
     root.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(root / "masks.npz", **split)
     train = visible_split(arrays, split, "train")
@@ -242,23 +230,27 @@ def build(args, dataset, mode, ratio, root, device):
         max_grad_norm=1.0,
         batch_size=768,
         catalog_size=n,
+        protocol=args.protocol,
         alpha=1.0,
         beta=0.25 if dataset == "Instruments" else 0.5,
         lambda_align=0.1,
     )
-    model = UMAGRTokenizer(
-        text_in_dim=arrays["text"].shape[1],
-        image_in_dim=arrays["image"].shape[1],
-        shared_dim=256,
-        trunk_layers=3,
-        trunk_heads=4,
-        num_emb_list=[256] * 4,
-        kmeans_init=False,
-        sk_epsilons=[0.0] * 4,
-        assignment_temperature=0.3,
-        lambda_consistency=0.025 if dataset == "Games" else 0.1,
-        lambda_usage=0.05 if dataset == "Arts" else 0.02,
-    )
+    model_args = {
+        "text_in_dim": arrays["text"].shape[1],
+        "image_in_dim": arrays["image"].shape[1],
+        "shared_dim": 256,
+        "trunk_layers": 3,
+        "trunk_heads": 4,
+        "num_emb_list": [256] * 4,
+        "kmeans_init": False,
+        "sk_epsilons": [0.0] * 4,
+        "assignment_temperature": 0.3,
+        "fusion_temperature": args.fusion_temperature,
+        "reliability_floor": 0.05 if args.protocol == "additional" else 0.0,
+        "lambda_consistency": 0.025 if dataset == "Games" else 0.1,
+        "lambda_usage": 0.05 if dataset == "Arts" else 0.02,
+    }
+    model = UMAGRTokenizer(**model_args)
     trainer = UMAGRTrainer(config, model)
     epoch, score = trainer.fit(
         paired_dataset=train.get("pair"),
@@ -276,10 +268,18 @@ def build(args, dataset, mode, ratio, root, device):
         "ratio": ratio,
         "seed": args.seed,
         "mask_seed": args.mask_seed,
+        "protocol": args.protocol,
+        "assignment_source": "manifest" if args.manifest_root is not None else "sampled",
+        "fusion_temperature": model.fusion_temperature,
+        "assignment_temperature": model.assignment_temperature,
+        "confidence_floor": model.reliability_floor,
         "catalog": dict(
             zip(ROUTES, np.bincount(split["catalog"], minlength=3).tolist(), strict=True)
         ),
         "counts": {key: len(ids) for key, ids in split.items() if key != "catalog"},
+        "tokenizer": model_args,
+        "tokenizer_learning_rate": config.lr,
+        "beta": config.beta,
         "tokenizer_epoch": epoch,
         "validation_loss": score,
         "tokenizer_parameters": sum(p.numel() for p in model.parameters()),

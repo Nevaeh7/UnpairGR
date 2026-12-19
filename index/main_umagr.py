@@ -10,7 +10,7 @@ from device_utils import get_preferred_device, set_seed
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="UMA-GR tokenizer pre-training")
+    parser = argparse.ArgumentParser(description="UnpairGR tokenizer training")
 
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--epochs", type=int, default=200)
@@ -38,7 +38,7 @@ def parse_args():
     parser.add_argument("--quant_e_dim", type=int, default=256)
     parser.add_argument("--kmeans_init", type=bool, default=True)
     parser.add_argument("--kmeans_iters", type=int, default=100)
-    parser.add_argument("--sk_epsilons", type=float, nargs="+", default=[0.0, 0.0, 0.0, 0.003])
+    parser.add_argument("--sk_epsilons", type=float, nargs="+", default=[0.0] * 4)
     parser.add_argument("--sk_iters", type=int, default=50)
     parser.add_argument("--use_linear", type=int, default=0)
 
@@ -48,7 +48,9 @@ def parse_args():
     parser.add_argument("--lambda_consistency", type=float, default=0.1, help="paired cross-view code consistency weight")
     parser.add_argument("--lambda_usage", type=float, default=0.02, help="codebook utilization regularization weight")
     parser.add_argument("--assignment_temperature", type=float, default=0.3, help="soft assignment temperature for consistency/utilization")
-    parser.add_argument("--reliability_floor", type=float, default=0.05, help="minimum modality reliability when building consensus fused reps")
+    parser.add_argument("--fusion_temperature", type=float, default=None,
+                        help="Temperature for entropy weighting only, defaults to assignment_temperature")
+    parser.add_argument("--reliability_floor", type=float, default=0.0, help="minimum modality reliability when building consensus fused reps")
     parser.add_argument(
         "--reliability_epsilon",
         type=float,
@@ -135,6 +137,7 @@ def main():
         sk_iters=args.sk_iters,
         use_linear=args.use_linear,
         assignment_temperature=args.assignment_temperature,
+        fusion_temperature=args.fusion_temperature,
         lambda_consistency=args.lambda_consistency,
         lambda_usage=args.lambda_usage,
         reliability_floor=args.reliability_floor,

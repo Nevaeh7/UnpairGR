@@ -109,7 +109,7 @@ if [[ "$RUN_PRETRAIN" == "1" ]]; then
     --output_dir "$PRETRAIN_OUT"
     --base_model "$ROOT/config/ckpt"
     --index_file .index_umagr.json
-    --tasks seqrec
+    --id_length 4 --tasks seqrec
     --valid_task seqrec
     --per_device_batch_size 512
     --learning_rate 1e-3
@@ -145,7 +145,7 @@ if [[ "$RUN_FINETUNE" == "1" || "$RUN_EVAL" == "1" ]]; then
         --index_file .index_umagr.json
         --text_index_file .index_umagr_text.json
         --image_index_file .index_umagr_image.json
-        --tasks seqrec
+        --id_length 4 --tasks seqrec
         --valid_task seqrec
         --modal_mix_prob 0
         --fusion_source_modal_mix_prob 0
@@ -178,7 +178,7 @@ if [[ "$RUN_FINETUNE" == "1" || "$RUN_EVAL" == "1" ]]; then
         --index_file .index_umagr.json \
         --text_index_file .index_umagr_text.json \
         --image_index_file .index_umagr_image.json \
-        --tasks seqrec \
+        --id_length 4 --tasks seqrec \
         --test_task seqrec \
         --num_beams "$NUM_BEAMS" \
         --filter_items \

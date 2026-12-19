@@ -26,6 +26,7 @@ class Collator(object):
         label_texts = [d["labels"] for d in batch]
 
         inputs = self.tokenizer(input_texts,
+                                add_special_tokens=not getattr(self.args, "id_length", 0),
                                 return_tensors="pt",
                                 padding="longest",
                                 max_length=self.tokenizer.model_max_length,
@@ -33,11 +34,15 @@ class Collator(object):
                                 return_attention_mask=True)
 
         labels = self.tokenizer(label_texts,
+                                add_special_tokens=not getattr(self.args, "id_length", 0),
                                 return_tensors="pt",
                                 padding="longest",
                                 max_length=self.tokenizer.model_max_length,
                                 truncation=True,
                                 return_attention_mask=True)
+        length = getattr(self.args, "id_length", 0)
+        if length and not torch.all(labels["attention_mask"].sum(1) == length):
+            raise ValueError("Each target must contain exactly one token per residual level")
         inputs['labels'] = labels['input_ids']
         inputs['labels'][inputs['labels'] == self.tokenizer.pad_token_id] = -100
 
@@ -67,6 +72,7 @@ class TestCollator(object):
 
         inputs = self.tokenizer(
             text=input_texts,
+            add_special_tokens=not getattr(self.args, "id_length", 0),
             return_tensors="pt",
             padding="longest",
             max_length=self.tokenizer.model_max_length,
@@ -97,6 +103,7 @@ class TestCollatorSave(object):
 
         inputs = self.tokenizer(
             text=input_texts,
+            add_special_tokens=not getattr(self.args, "id_length", 0),
             return_tensors="pt",
             padding="longest",
             max_length=self.tokenizer.model_max_length,

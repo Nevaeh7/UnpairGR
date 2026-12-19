@@ -10,17 +10,20 @@ import numpy as np
 import torch
 
 from build_missing_indices import (
+    ADDITIONAL_MASK_SEED,
     MASK_SEED,
     ROUTES,
     active_catalog,
     load_manifest,
     partition,
-    unique_ids,
     visible_split,
 )
+from check_visibility import compare
 from index.models.uma_gr import UMAGRTokenizer
+from index.recommender import encode
+from index.semantic_ids import unique_ids
 from index.trainer_umagr import UMAGRTrainer
-from train_missing import run
+from train_missing import run, write_summary
 
 
 class MissingModalityTest(unittest.TestCase):
@@ -48,8 +51,100 @@ class MissingModalityTest(unittest.TestCase):
                             self.assertTrue(np.all(routes[rows] == code))
                             ids.append(rows)
                     np.testing.assert_array_equal(np.sort(np.concatenate(ids)), np.arange(n))
-        games = partition(13839, "Random", 75)
+        games = partition(13839, "Random", 75, ADDITIONAL_MASK_SEED, protocol="additional")
         self.assertEqual(np.bincount(games["catalog"]).tolist(), [3460, 5180, 5199])
+
+    def test_additional_zero_pair_splits(self):
+        cases = [
+            (9416, [4059, 3991, 451, 444, 471]),
+            (13839, [5912, 5920, 657, 658, 692]),
+            (6250, [2684, 2660, 298, 296, 312]),
+        ]
+        for n, expected in cases:
+            split = partition(n, "Random", 100, ADDITIONAL_MASK_SEED, protocol="additional")
+            names = ["train_text", "train_image", "valid_text", "valid_image", "diagnostic"]
+            self.assertEqual([len(split[k]) for k in names], expected)
+            self.assertEqual(len(split["train_pair"]) + len(split["valid_pair"]), 0)
+
+    def test_fusion_temperature_and_nearest_code(self):
+        model = UMAGRTokenizer(
+            8,
+            4,
+            shared_dim=8,
+            trunk_layers=1,
+            trunk_heads=2,
+            num_emb_list=[8] * 4,
+            kmeans_init=False,
+        )
+        model.eval()
+        distances = torch.arange(8, dtype=torch.float32).reshape(1, 1, 8).expand(3, 4, -1)
+        equal = torch.zeros_like(distances)
+        self.assertLess(float(model._reliability_from_distances(equal).max()), 1e-6)
+        confidence = model._reliability_from_distances(distances)
+        usage = model._usage_regularization([distances])
+        consistency = model._consistency_loss(distances, equal, distances)
+        model.fusion_temperature = 1.0
+        self.assertTrue((model._reliability_from_distances(distances) < confidence).all())
+        torch.testing.assert_close(model._usage_regularization([distances]), usage)
+        torch.testing.assert_close(
+            model._consistency_loss(distances, equal, distances), consistency
+        )
+        model.reliability_floor = 0.05
+        torch.testing.assert_close(
+            model._reliability_from_distances(equal), torch.full((3, 1), 0.05)
+        )
+        _, _, codes, dist = model.shared_codebook(torch.randn(3, 8))
+        torch.testing.assert_close(codes, dist.argmin(-1))
+
+    def test_target_length(self):
+        tokens = torch.tensor([[2, 259, 516, 773], [3, 260, 517, 774]])
+        batch = torch.tensor([[0, 1, 0, -1]])
+        x, y = encode(batch, tokens)
+        self.assertEqual(x.tolist(), [[2, 259, 516, 773, 0, 0, 0, 0]])
+        self.assertEqual(y.tolist(), [[3, 260, 517, 774]])
+        x, y = encode(batch, tokens, include_eos=True)
+        self.assertEqual(int(x[0, 4]), 1)
+        self.assertEqual(y.tolist(), [[3, 260, 517, 774, 1]])
+
+    def test_full_t5_tokenization(self):
+        from transformers import T5Tokenizer
+
+        from collator import Collator, TestCollatorSave
+
+        args = Namespace(id_length=4, only_train_response=False)
+        tokenizer = T5Tokenizer.from_pretrained(
+            Path(__file__).resolve().parents[1] / "config" / "ckpt",
+            local_files_only=True,
+            model_max_length=512,
+        )
+        tokenizer.add_tokens(sorted(f"<{c}_{j}>" for c in "abcd" for j in range(256)))
+        target = "<a_0><b_57><c_168><d_255>"
+        example = [{"input_ids": target * 2, "labels": target, "label": 0}]
+        train = Collator(args, tokenizer)(example)
+        test, _, _ = TestCollatorSave(args, tokenizer)(example)
+        self.assertEqual(tuple(train["input_ids"].shape), (1, 8))
+        self.assertEqual(tuple(train["labels"].shape), (1, 4))
+        self.assertTrue(torch.equal(train["input_ids"], test["input_ids"]))
+
+    def test_summary_retains_prior_conditions(self):
+        for protocol in ("paper", "additional"):
+            root = self.root / protocol / "Games" / "random_r100_seed2026"
+            root.mkdir(parents=True)
+            info = {
+                "protocol": protocol,
+                "seed": 2026,
+                "mask_seed": 2026,
+                "fusion_temperature": 0.3,
+                "dataset": "Games",
+                "mode": "Random",
+                "ratio": 100,
+            }
+            (root / "observations.json").write_text(json.dumps(info))
+            (root / "result.json").write_text(
+                json.dumps({"mean_results": {"hit@10": 0.1, "ndcg@10": 0.05}})
+            )
+            summary = write_summary(self.root)
+        self.assertEqual(len(summary.read_text().splitlines()), 3)
 
     def test_fixed_manifest(self):
         path = self.root / "games_ot_r50_seed2026.manifest.json"
@@ -207,6 +302,9 @@ class MissingModalityTest(unittest.TestCase):
         resolved = unique_ids(repeated, k=4)
         self.assertFalse(resolved[:, :2].any())
         self.assertEqual(len(np.unique(resolved, axis=0)), 9)
+        # Exhaust two suffix levels. The first position must remain unchanged.
+        deep = unique_ids(np.zeros((17, 4), dtype=int), k=4)
+        self.assertEqual(deep[-1].tolist(), [0, 1, 0, 0])
 
     def test_scratch_recommender(self):
         folder = self.root / "Games"
@@ -220,6 +318,8 @@ class MissingModalityTest(unittest.TestCase):
             out_base=self.root / "output",
             seed=2026,
             mask_seed=MASK_SEED,
+            protocol="paper",
+            fusion_temperature=0.3,
             manifest_root=None,
             tokenizer_epochs=2,
             epochs=2,
@@ -234,8 +334,21 @@ class MissingModalityTest(unittest.TestCase):
         with np.load(path / "predictions.npz") as pred:
             self.assertEqual(pred["target"].tolist(), [16, 58])
             self.assertEqual(pred["top20"].shape, (2, 20))
+        info = json.loads((path / "observations.json").read_text())
+        model = UMAGRTokenizer(**info["tokenizer"])
+        model.load_state_dict(
+            torch.load(path / "tokenizer_best.pt", map_location="cpu", weights_only=True)["model"]
+        )
+        with np.load(path / "masks.npz") as saved:
+            counts = compare(model.eval(), self.features, saved["catalog"], "cpu")
+        self.assertEqual(counts["raw_ids_changed"], 0)
+        self.assertEqual(counts["final_ids_changed"], 0)
+        self.assertGreater(counts["two_view_reference_ids_changed"], 0)
         args.build = args.train = False
         self.assertEqual(result, run(args, "Games", "Random", 100, torch.device("cpu")))
+        args.manifest_root = self.root
+        with self.assertRaisesRegex(ValueError, "observation source"):
+            run(args, "Games", "Random", 100, torch.device("cpu"))
 
 
 if __name__ == "__main__":

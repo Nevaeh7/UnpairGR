@@ -24,9 +24,8 @@ class ProjectionMLP(nn.Module):
 
 class UMAGRTokenizer(nn.Module):
     """
-    MAQE-style tokenizer for UMA-GR.
+    UnpairGR tokenizer for frozen item features.
 
-    Design adapted to the current repository:
     - inputs are frozen pre-extracted text/image embeddings
     - modality-specific projection layers map them to a shared dimension
     - a shared Transformer trunk processes both modalities
@@ -35,7 +34,7 @@ class UMAGRTokenizer(nn.Module):
 
     def __init__(
         self,
-        text_in_dim: int = 768,
+        text_in_dim: int = 4096,
         image_in_dim: int = 768,
         shared_dim: int = 256,
         trunk_layers: int = 3,
@@ -49,12 +48,13 @@ class UMAGRTokenizer(nn.Module):
         sk_iters: int = 50,
         use_linear: int = 0,
         assignment_temperature: float = 0.3,
-        lambda_consistency: float = 0.0,
-        lambda_usage: float = 0.0,
-        reliability_floor: float = 0.05,
+        lambda_consistency: float = 0.1,
+        lambda_usage: float = 0.02,
+        reliability_floor: float = 0.0,
         share_trunk: bool = True,
         share_codebook: bool = True,
         reliability_epsilon: float = 1e-6,
+        fusion_temperature: Optional[float] = None,
     ):
         super().__init__()
         reliability_epsilon = float(reliability_epsilon)
@@ -63,7 +63,7 @@ class UMAGRTokenizer(nn.Module):
         if num_emb_list is None:
             num_emb_list = [256, 256, 256, 256]
         if sk_epsilons is None:
-            sk_epsilons = [0.0, 0.0, 0.0, 0.003]
+            sk_epsilons = [0.0] * len(num_emb_list)
         if quant_e_dim is None:
             quant_e_dim = shared_dim
 
@@ -74,6 +74,13 @@ class UMAGRTokenizer(nn.Module):
         self.trunk_heads = trunk_heads
         self.num_emb_list = num_emb_list
         self.quant_e_dim = quant_e_dim
+        if fusion_temperature is None:
+            fusion_temperature = assignment_temperature
+        if not all(math.isfinite(t) and t > 0 for t in (assignment_temperature, fusion_temperature)):
+            raise ValueError("Temperatures must be finite and positive")
+        if not 0 <= reliability_floor <= 1:
+            raise ValueError("Confidence floor must be in [0, 1]")
+        self.fusion_temperature = fusion_temperature
         self.assignment_temperature = assignment_temperature
         self.lambda_consistency = lambda_consistency
         self.lambda_usage = lambda_usage
@@ -160,20 +167,19 @@ class UMAGRTokenizer(nn.Module):
             return self.image_codebook
         return self.text_codebook
 
-    def quantize(self, r: torch.Tensor, use_sk: bool = True, modality: str = "pair"):
+    def quantize(self, r: torch.Tensor, use_sk: bool = False, modality: str = "pair"):
         q_in = self.pre_quant(r)
         q_out, q_loss, indices, distances = self._codebook_for(modality)(q_in, use_sk=use_sk)
         r_hat = self.post_quant(q_out)
         return r_hat, q_loss, indices, distances
 
-    def encode_and_quantize(self, x: torch.Tensor, modality: str, use_sk: bool = True):
+    def encode_and_quantize(self, x: torch.Tensor, modality: str, use_sk: bool = False):
         r = self.encode(x, modality)
         r_hat, q_loss, indices, distances = self.quantize(r, use_sk=use_sk, modality=modality)
         return r, r_hat, q_loss, indices, distances
 
     def _distances_to_probs(self, distances: torch.Tensor) -> torch.Tensor:
-        temperature = max(self.assignment_temperature, 1e-6)
-        return torch.softmax(-distances / temperature, dim=-1)
+        return torch.softmax(-distances / self.assignment_temperature, dim=-1)
 
     def _normalized_entropy(self, probs: torch.Tensor) -> torch.Tensor:
         entropy = -(probs.clamp_min(1e-12) * probs.clamp_min(1e-12).log()).sum(dim=-1)
@@ -181,7 +187,8 @@ class UMAGRTokenizer(nn.Module):
         return entropy / max_entropy.clamp_min(1e-12)
 
     def _reliability_from_distances(self, distances: torch.Tensor) -> torch.Tensor:
-        probs = self._distances_to_probs(distances)
+        # A fusion-temperature sweep must leave the two regularizers unchanged.
+        probs = torch.softmax(-distances / self.fusion_temperature, dim=-1)
         mean_entropy = self._normalized_entropy(probs).mean(dim=1, keepdim=True)
         reliability = (1.0 - mean_entropy).clamp_min(self.reliability_floor)
         return reliability
@@ -267,8 +274,11 @@ class UMAGRTokenizer(nn.Module):
         self,
         text_x: torch.Tensor,
         image_x: torch.Tensor,
-        fuse_mode: str = "mean",
+        fuse_mode: str = "consensus",
     ) -> torch.Tensor:
+        if fuse_mode == "consensus":
+            paired_rep, *_ = self._paired_consensus_representation(text_x, image_x)
+            return paired_rep
         r_text = self.encode(text_x, "text")
         r_image = self.encode(image_x, "image")
 
@@ -278,9 +288,6 @@ class UMAGRTokenizer(nn.Module):
             return r_text
         if fuse_mode == "image":
             return r_image
-        if fuse_mode == "consensus":
-            paired_rep, *_ = self._paired_consensus_representation(text_x, image_x)
-            return paired_rep
         raise ValueError(f"Unsupported fuse_mode: {fuse_mode}")
 
     def compute_phase1_loss(
@@ -292,7 +299,7 @@ class UMAGRTokenizer(nn.Module):
         alpha: float = 1.0,
         beta: float = 0.5,
         lambda_align: float = 0.1,
-        use_sk: bool = True,
+        use_sk: bool = False,
     ):
         if (paired_text is None) != (paired_image is None):
             raise ValueError("A paired example must supply both views")
@@ -369,7 +376,7 @@ class UMAGRTokenizer(nn.Module):
         text_x: Optional[torch.Tensor] = None,
         image_x: Optional[torch.Tensor] = None,
         use_sk: bool = False,
-        fuse_mode: str = "mean",
+        fuse_mode: str = "consensus",
     ):
         if text_x is not None and image_x is not None:
             rep = self.pair_representation(text_x, image_x, fuse_mode=fuse_mode)

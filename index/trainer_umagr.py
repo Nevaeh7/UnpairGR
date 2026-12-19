@@ -95,7 +95,7 @@ class UMAGRTrainer:
         """Fit all four residual codebooks from visible training features only."""
         model = self.model
         model.eval()
-        groups = []
+        groups = {}
         for route, dataset in streams.items():
             if dataset is None or not len(dataset):
                 continue
@@ -108,10 +108,22 @@ class UMAGRTrainer:
                     encoded.append(torch.stack([(text + image) / 2, text, image]))
                 else:
                     encoded.append(model.pre_quant(model.encode(batch, route)).unsqueeze(0))
-            groups.extend(torch.cat(encoded, dim=1).unbind(0))
+            groups[route] = torch.cat(encoded, dim=1).unbind(0)
         if not groups:
             raise ValueError("At least one observed training stream is required")
-        residual = torch.cat(groups)
+        # Pool paired means, visible text and visible images in that order.
+        points = []
+        if "pair" in groups:
+            paired, text, image = groups["pair"]
+            points.extend([paired, text])
+        points.extend(groups.get("text", ()))
+        if "pair" in groups:
+            points.append(image)
+        points.extend(groups.get("image", ()))
+        residual = torch.cat(points)
+        if getattr(self.args, "protocol", None) == "additional":
+            # The matched comparison caps the initialization sample at 3 x 4,096.
+            residual = residual[:12288]
         rng = torch.Generator(device=self.device).manual_seed(seed)
         for layer in model.shared_codebook.vq_layers:
             rows = torch.randint(len(residual), (layer.n_e,), generator=rng, device=self.device)
@@ -269,7 +281,7 @@ class UMAGRTrainer:
             start_time = time()
             for batch in iter_data:
                 self.optimizer.zero_grad()
-                loss, stats = self._loss(**batch, use_sk=not observed)
+                loss, stats = self._loss(**batch, use_sk=False)
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Non-finite tokenizer loss")
                 loss.backward()

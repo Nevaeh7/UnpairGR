@@ -7,8 +7,23 @@ This repository contains the implementation of
 
 ![Overview of the UnpairGR framework](assets/method.png)
 
-The framework combines modality-agnostic item quantization with
-modality-conditioned generative recommendation.
+UnpairGR maps paired, text-only and image-only items into one semantic ID
+space. Two projections feed a shared three-layer Transformer (four heads,
+hidden size 256). Each item receives four codes from the same four residual
+codebooks, with 256 entries per level. T5 predicts the next item from the
+sequence of these IDs.
+
+| Experiment | Entry point | Recommender initialization |
+| --- | --- | --- |
+| Fully observed inputs with cross-domain pretraining | `bash run_fully_observed.sh` | Pretrain on six source datasets, then fine-tune per target dataset |
+| Matched observations in Section 4.1 and Appendix A.1 | `bash run_missing_modality.sh` | A fresh T5 for each condition |
+| Additional comparisons with matched T5 initialization | `PROTOCOL=additional bash run_missing_modality.sh` | A fresh T5 with the same initialization for a given seed |
+
+The commands implement the three-layer UnpairGR model in Section 3. The 50% paired
+ablation study in Appendix A.4 uses its own expanded pretrained vocabulary.
+The ratios in Figure 3 apply only to target items with fixed histories and
+models. The missing-modality command varies training and evaluation inputs
+for the whole catalog. The ratio counts items that retain exactly one view.
 
 ## Setup
 
@@ -28,11 +43,11 @@ scripts.
 1. Download the Amazon 2018 ratings, metadata, and product images.
 2. Keep items with both usable text metadata and an image, apply 5-core
    filtering, remap user/item IDs, and sort each user's interactions
-   chronologically. Use leave-one-out splitting: the last interaction is for
-   testing and the second-to-last interaction is for validation.
-3. Encode each item's title and description with `huggyllama/llama-7b` using
-   mean pooling, and save the features as `{dataset}.emb-llama-td.npy`.
-4. Encode one image per item with CLIP `ViT-L/14`, and save the features as
+   chronologically. Reserve each user’s last interaction for testing and the
+   preceding interaction for validation.
+3. Encode the available title, brand and description with `huggyllama/llama-7b` using
+   mean pooling, and save the 4,096-dimensional features as `{dataset}.emb-llama-td.npy`.
+4. Encode one image per item with CLIP `ViT-L/14` and save the 768-dimensional features as
    `{dataset}.emb-ViT-L-14.npy`.
 
 Prepare the three target datasets (`Arts`, `Games`, and `Instruments`) and the
@@ -89,8 +104,16 @@ RUN_PRETRAIN=0 RUN_FINETUNE=0 RUN_EVAL=0 \
 bash run_fully_observed.sh
 ```
 
-Paired consensus uses
-`(reliability + 1e-6) / (text_reliability + image_reliability + 2e-6)`.
+For each view, confidence is one minus the average assignment entropy
+normalized by `log(256)`. Section 3.1.2 gives the text weight as
+`(c_text + 1e-6) / (c_text + c_image + 2e-6)`. The image receives the
+remaining weight. Single-view items bypass fusion.
+
+Both entry points select the nearest code at every level. A stop-gradient
+update preserves the encoder gradient through later residuals. After fitting,
+both use [the same suffix rule](index/semantic_ids.py) in ascending item ID
+order. A collision changes the shortest suffix that has an unused value.
+This preserves the longest available prefix.
 
 ### 2. Pre-training
 
@@ -126,8 +149,11 @@ outputs/fully_observed/unpairgr_fully_observed_results.csv
 
 This workflow implements the observation rule in Section 4.1 and Appendix A.1.
 It fits a new tokenizer for each condition and trains a fresh T5 on its IDs.
-The commands below use the **from-scratch comparison** with 4,854,656 T5
-parameters. The fully observed workflow above includes cross-domain pretraining.
+The T5 model has four encoder and four decoder layers, hidden size 128,
+six attention heads, feed-forward size 1,024 and 3,086 vocabulary entries
+(4,854,656 parameters). Both missing-modality settings start from the frozen
+features and interaction sequences. Neither reads a fully observed semantic
+ID file or a previously trained target recommender.
 
 ### Run one condition
 
@@ -158,12 +184,54 @@ The ratio is the percentage of catalog items assigned a single modality
 | IO | Image only |
 | Random | Either text or image with equal probability |
 
+### Paper settings and additional comparisons
+
+`PROTOCOL=paper` is the default. It samples `round(r * N)` distinct items
+uniformly without replacement, where `r` is the missingness ratio as a
+fraction. The default mask seed is 2026. The model uses the confidence
+formula above and trains on the four target codes in Section 3.3. A
+candidate score is the sum of the four conditional log probabilities.
+
+`PROTOCOL=additional` selects the matched, from-scratch comparison. It fixes
+the observation split across optimization seeds (`MASK_SEED=20260929`)
+and stratifies the selected count by diagnostic membership. It floors each
+confidence score at 0.05 before smoothing. The T5 training sequences include
+an end-of-sequence marker. The item ID still has four positions, and only those four codes
+contribute to the ranking score. `FUSION_TEMPERATURE` controls the fusion weights alone. The
+assignment consistency and usage losses keep temperature 0.30.
+
+For the additional zero-pair comparison, run the following commands.
+
+```bash
+export DATA_ROOT=/path/to/data
+export OUT_BASE="$PWD/outputs/zero_pair"
+PROTOCOL=additional DATASETS=Games MODES=Random RATIOS=100 bash run_missing_modality.sh
+```
+
+With 13,839 Games items, the default additional split reserves 692 for
+diagnostics. Training contains 5,912 text-only and 5,920 image-only items.
+Validation contains 657 text-only and 658 image-only items. The paired
+count is zero in training, validation and the recommendation catalog.
+
+To test whether withheld views affect the frozen IDs, run the diagnostic
+after training. It replaces only withheld rows with Gaussian noise normalized
+to unit root mean square. It compares raw and final recommendation IDs,
+then separately compares two-view references. It reads the selected weights
+and leaves the training data, checkpoints and recommendation catalog unchanged.
+
+```bash
+python3 check_visibility.py --data-root "$DATA_ROOT" \
+  --run-dir "$OUT_BASE/additional/Games/random_r100_seed2026"
+```
+
+Set `RATIOS=0` to train a fully observed reference with the same
+from-scratch recommender. This setting keeps both views of every item.
+
 ### How the observation rule is enforced
 
 1. [Assign items](build_missing_indices.py) before reading feature rows.
    A fixed permutation reserves 5% of items for diagnostics. The assignment
-   covers the entire catalog, with the rounded single-view count split
-   proportionally across diagnostic and remaining items. The remaining
+   covers the entire catalog, including the diagnostic subset. The remaining
    items are split 9:1 for tokenizer training and validation within each
    observation group. Only visible rows are gathered and normalized by
    their root mean square.
@@ -186,8 +254,8 @@ The ratio is the percentage of catalog items assigned a single modality
 
 ### Settings and outputs
 
-- `SEED=2026` controls optimization. `MASK_SEED=20260929` fixes the
-  observation split across optimization seeds in this comparison.
+- `SEED=2026` controls optimization. `MASK_SEED` controls the observation
+  split independently. Both temperatures default to 0.30.
 - To supply fixed assignments, set `MANIFEST_ROOT` to a directory with files
   named `{dataset}_{mode}_r{ratio}_seed{seed}.manifest.json` in lowercase.
   The existing manifest convention uses `ot`, `oi` and `random` for TO,
@@ -199,9 +267,13 @@ The ratio is the percentage of catalog items assigned a single modality
 - For separate stages, use `RUN_TRAIN=0 RUN_EVAL=0` to build the tokenizer
   and catalog, then `RUN_BUILD=0` to train and evaluate T5. Use
   `RUN_BUILD=0 RUN_TRAIN=0` to evaluate an existing condition. Keep the
-  same dataset, mode, ratio, seeds and output directory across stages.
+  same protocol, dataset, mode, ratio, seeds, temperature, manifest setting
+  and output directory across stages. Use a separate `OUT_BASE` for each
+  temperature or alternative assignment at the same ratio.
 - The default grid writes `unpairgr_missing_results.csv` to `OUT_BASE`.
-  For the example above, inspect `$OUT_BASE/Games/random_r100_seed2026/`.
+  The summary includes all completed conditions in that directory.
+  Each run writes to `OUT_BASE/{protocol}/{dataset}/{mode}_r{ratio}_seed{seed}/`
+  with a lowercase mode name.
 
 | File | Contents |
 | --- | --- |

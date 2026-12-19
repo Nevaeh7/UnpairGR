@@ -15,6 +15,7 @@ from build_missing_indices import (
     MASK_SEED,
     build,
     observation_split,
+    single_view_beta,
 )
 from index import recommender
 from index.device_utils import get_preferred_device
@@ -104,6 +105,13 @@ def run(args, dataset, mode, ratio, device):
     setting = (dataset, mode, ratio, args.seed, args.mask_seed)
     if tuple(report[k] for k in ("dataset", "mode", "ratio", "seed", "mask_seed")) != setting:
         raise ValueError("This directory belongs to a different observation condition")
+    # With fully observed inputs the single-view loss is inactive.
+    expected_beta = single_view_beta(dataset, args.protocol)
+    if ratio > 0 and report["beta"] != expected_beta:
+        raise ValueError(
+            f"Saved tokenizer used beta={report['beta']}, but {args.protocol} on {dataset} "
+            f"requires beta={expected_beta}. Rebuild with RUN_BUILD=1 in a fresh OUT_BASE."
+        )
     if (
         digest(root / "catalog.npz") != report["catalog_sha256"]
         or digest(root / "masks.npz") != report["masks_sha256"]
@@ -151,6 +159,7 @@ def write_summary(base):
                 "seed": meta["seed"],
                 "mask_seed": meta["mask_seed"],
                 "fusion_temperature": meta["fusion_temperature"],
+                "beta": meta["beta"],
                 "dataset": meta["dataset"],
                 "condition": meta["mode"],
                 "ratio": meta["ratio"],

@@ -186,6 +186,21 @@ The ratio is the percentage of catalog items assigned a single modality
 
 ### Paper settings and additional comparisons
 
+The single-view loss weight β scales the reconstruction and quantization
+losses for text-only and image-only products. The default follows Figure 7
+in Appendix C. Only the additional comparison on Instruments uses β = 0.25.
+
+| Protocol | Arts | Games | Instruments |
+| --- | ---: | ---: | ---: |
+| `PROTOCOL=paper` (default) | 0.5 | 0.5 | 0.5 |
+| `PROTOCOL=additional` | 0.5 | 0.5 | 0.25 |
+
+With fully observed inputs, both single-view groups are empty and β has no
+effect. The tokenizer saves `beta` in `observations.json`. The evaluation
+summary includes it for each run. When reusing a catalog with missing views,
+the saved β must match the selected protocol. To change β, rebuild the
+tokenizer with `RUN_BUILD=1` in a fresh `OUT_BASE`.
+
 `PROTOCOL=paper` is the default. It samples `round(r * N)` distinct items
 uniformly without replacement, where `r` is the missingness ratio as a
 fraction. The default mask seed is 2026. The model uses the confidence

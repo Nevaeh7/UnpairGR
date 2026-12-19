@@ -1,5 +1,6 @@
 """Small CPU checks. No dataset downloads or saved IDs are needed."""
 
+import csv
 import json
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from build_missing_indices import (
     active_catalog,
     load_manifest,
     partition,
+    single_view_beta,
     visible_split,
 )
 from check_visibility import compare
@@ -34,6 +36,39 @@ class MissingModalityTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         rng = np.random.default_rng(0)
         self.features = {"text": rng.normal(size=(64, 8)), "image": rng.normal(size=(64, 4))}
+
+    def test_single_view_beta(self):
+        for dataset in ("Arts", "Games", "Instruments"):
+            self.assertEqual(single_view_beta(dataset, "paper"), 0.5)
+            expected = 0.25 if dataset == "Instruments" else 0.5
+            self.assertEqual(single_view_beta(dataset, "additional"), expected)
+
+    def test_reject_old_instruments_paper_tokenizer(self):
+        args = Namespace(
+            out_base=self.root,
+            protocol="paper",
+            seed=2026,
+            mask_seed=MASK_SEED,
+            fusion_temperature=0.3,
+            build=False,
+            train=True,
+            evaluate=False,
+        )
+        root = self.root / "paper" / "Instruments" / "random_r100_seed2026"
+        root.mkdir(parents=True)
+        metadata = {
+            "dataset": "Instruments",
+            "mode": "Random",
+            "ratio": 100,
+            "seed": args.seed,
+            "protocol": args.protocol,
+            "mask_seed": args.mask_seed,
+            "fusion_temperature": args.fusion_temperature,
+            "beta": 0.25,
+        }
+        (root / "observations.json").write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, r"beta=0\.25.*beta=0\.5"):
+            run(args, "Instruments", "Random", 100, torch.device("cpu"))
 
     def test_partitions(self):
         for n in (9416, 13839, 6250):
@@ -127,15 +162,16 @@ class MissingModalityTest(unittest.TestCase):
         self.assertTrue(torch.equal(train["input_ids"], test["input_ids"]))
 
     def test_summary_retains_prior_conditions(self):
-        for protocol in ("paper", "additional"):
-            root = self.root / protocol / "Games" / "random_r100_seed2026"
+        for protocol, beta in [("paper", 0.5), ("additional", 0.25)]:
+            root = self.root / protocol / "Instruments" / "random_r100_seed2026"
             root.mkdir(parents=True)
             info = {
                 "protocol": protocol,
                 "seed": 2026,
                 "mask_seed": 2026,
                 "fusion_temperature": 0.3,
-                "dataset": "Games",
+                "dataset": "Instruments",
+                "beta": beta,
                 "mode": "Random",
                 "ratio": 100,
             }
@@ -144,7 +180,13 @@ class MissingModalityTest(unittest.TestCase):
                 json.dumps({"mean_results": {"hit@10": 0.1, "ndcg@10": 0.05}})
             )
             summary = write_summary(self.root)
-        self.assertEqual(len(summary.read_text().splitlines()), 3)
+        with summary.open() as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            {row["protocol"]: float(row["beta"]) for row in rows},
+            {"paper": 0.5, "additional": 0.25},
+        )
 
     def test_fixed_manifest(self):
         path = self.root / "games_ot_r50_seed2026.manifest.json"

@@ -17,6 +17,11 @@ MASK_SEED = 2026
 ADDITIONAL_MASK_SEED = 20260929
 
 
+def single_view_beta(dataset: str, protocol: str) -> float:
+    """Weight of the text-only and image-only losses in Eq. 14."""
+    return 0.25 if protocol == "additional" and dataset == "Instruments" else 0.5
+
+
 def normalize_route(value: str) -> str:
     lowered = str(value).lower()
     if lowered in {"text", "text_only", "ot", "to"}:
@@ -232,7 +237,7 @@ def build(args, dataset, mode, ratio, root, device):
         catalog_size=n,
         protocol=args.protocol,
         alpha=1.0,
-        beta=0.25 if dataset == "Instruments" else 0.5,
+        beta=single_view_beta(dataset, args.protocol),
         lambda_align=0.1,
     )
     model_args = {

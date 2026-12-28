@@ -5,6 +5,9 @@ This repository contains the official source code for the paper
 
 [![arXiv](https://img.shields.io/badge/arXiv-2608.02477-b31b1b.svg)](https://arxiv.org/pdf/2608.02477)
 
+> [!NOTE]
+> This repository currently contains a preliminary implementation of UnpairGR. We will release the final implementation as soon as the paper is accepted.
+
 ## Setup
 
 ```bash
